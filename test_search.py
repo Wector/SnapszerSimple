@@ -6,7 +6,8 @@ import numpy as np
 
 import search_agent
 from benchmark import play_match, random_policy
-from search_agent import STOCK, action_values, evaluate, search_policy, view
+from ppo_agent import Agent
+from search_agent import STOCK, action_values, evaluate, rollout_policy, search_policy, view
 from snapszer_base import EXCHANGE_TRUMP_ACTION, NUM_CARDS, SnapszerState
 
 
@@ -88,25 +89,50 @@ def test_solver_matches_the_rules_with_closed_or_empty_talon():
     check_against_minimax(positions(300, 2, lambda s: s.strict_rules_active() and not s.closed))
 
 
+def reshuffle_hidden(s, rng):
+    """The same position with every card the player to move cannot know dealt again."""
+    opp = 1 - s.current_player
+    known, possible, unseen, size = view(s)[10:]
+    assert (known | possible) & s.hand_masks[opp] == s.hand_masks[opp]  # the truth is never ruled out
+    pool = [c for c in range(NUM_CARDS) if possible >> c & 1]
+    fixed = [c for c in range(NUM_CARDS) if known >> c & 1]
+    rng.shuffle(pool)
+    t = clone(s)
+    t.hands[opp] = sorted(fixed + pool[:size - len(fixed)])
+    t.hand_masks[opp] = sum(1 << c for c in t.hands[opp])
+    rest = [c for c in range(NUM_CARDS) if unseen >> c & 1 and c not in t.hands[opp]]
+    rng.shuffle(rest)
+    t.stock = s.stock[:s.stock_idx] + rest[:STOCK - s.stock_idx]
+    t.deck = None
+    return t
+
+
 def test_no_hidden_information():
-    """Reshuffling all cards the player cannot know must not change its opinion."""
     rng = random.Random(0)
     for s in positions(150, 3, lambda s: sum(s.tricks_won) >= 2):
-        before = evaluate([s], 3, seed=7)
-        opp = 1 - s.current_player
-        _, _, _, _, _, _, _, _, _, _, known, possible, unseen, size = view(s)
-        assert (known | possible) & s.hand_masks[opp] == s.hand_masks[opp]  # the truth is never ruled out
-        pool = [c for c in range(NUM_CARDS) if possible >> c & 1]
-        fixed = [c for c in range(NUM_CARDS) if known >> c & 1]
-        rng.shuffle(pool)
-        t = clone(s)
-        t.hands[opp] = sorted(fixed + pool[:size - len(fixed)])
-        t.hand_masks[opp] = sum(1 << c for c in t.hands[opp])
-        rest = [c for c in range(NUM_CARDS) if unseen >> c & 1 and c not in t.hands[opp]]
-        rng.shuffle(rest)
-        t.stock = s.stock[:s.stock_idx] + rest[:STOCK - s.stock_idx]
-        t.deck = None
-        assert np.array_equal(before, evaluate([t], 3, seed=7))
+        assert np.array_equal(evaluate([s], 3, seed=7), evaluate([reshuffle_hidden(s, rng)], 3, seed=7))
+
+
+def test_rollouts_use_no_hidden_information_and_leave_the_state_alone():
+    rng, agent = random.Random(0), Agent(16)
+    states = positions(80, 5, lambda s: True)
+    before = [clone(s) for s in states]
+    moves = rollout_policy(agent, worlds=4, seed=1)(states)
+    assert states == before
+    assert all(a in s.legal_actions() for a, s in zip(moves, states))
+    assert moves == rollout_policy(agent, worlds=4, seed=1)([reshuffle_hidden(s, rng) for s in states])
+
+
+def test_rollout_result_is_a_real_game_result():
+    """Playing out must agree with finishing the game on the real engine, endgame solver included."""
+    def first_legal(states):
+        return [s.legal_actions()[-1] for s in states]
+
+    for s in positions(200, 6, lambda s: True):
+        got = search_agent._play_out([clone(s)], first_legal)[0]
+        while not s.is_terminal() and not search_agent._in_drawn_endgame(s):
+            s.apply_action(first_legal([s])[0])
+        assert got == minimax(s)
 
 
 def test_dealt_worlds_are_possible():

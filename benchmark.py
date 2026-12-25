@@ -3,6 +3,11 @@
     python benchmark.py models/snapszer_v6_forced_hard/final.pt
     python benchmark.py NEW.pt --opponents rule models/snapszer_v6_forced_hard/final.pt --deals 5000
 
+Search players (search_agent.py) are named search[DEALS][:CHECKPOINT]:
+    search30           30 sampled deals per move, no network
+    search30:FINAL.pt  30 sampled deals per move, played out by that agent
+They are slow, so use fewer --deals, for example 200.
+
 Every deal is played twice with the seats swapped, so neither the cards nor the
 opening lead favour one side. Game points per game is the number to optimise: it is what
 the game is scored on, and it has far more headroom than the win rate against random.
@@ -130,12 +135,20 @@ def make_policy(name, device, seed):
         return random_policy(random.Random(seed))
     if name == "rule":
         return rule_policy
+    if name.startswith("search"):
+        # Imported only when needed: compiling the solver takes about 10 seconds.
+        from search_agent import rollout_policy, search_policy
+        kind, _, path = name.partition(":")
+        worlds = int(kind[len("search"):] or 30)
+        if path:
+            return rollout_policy(load_agent(path, device), worlds, device=device, seed=seed)
+        return search_policy(worlds, seed)
     return agent_policy(load_agent(name, device), device, seed)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("agents", nargs="+", help="checkpoint paths, or 'rule' / 'random'")
+    parser.add_argument("agents", nargs="+", help="checkpoint paths, 'rule', 'random', or a search player (see above)")
     parser.add_argument("--opponents", nargs="+", default=["random", "rule"], help="same choices as agents")
     parser.add_argument("--deals", type=int, default=2000, help="deals per match; each is played from both seats")
     parser.add_argument("--seed", type=int, default=0)
@@ -143,7 +156,8 @@ def main():
     args = parser.parse_args()
 
     def label(name):
-        return name if name in ("random", "rule") else os.path.join(*os.path.normpath(name).split(os.sep)[-2:])
+        prefix, _, path = name.rpartition(":") if name.startswith("search") else ("", "", name)
+        return (prefix + ":" if prefix else "") + os.sep.join(os.path.normpath(path).split(os.sep)[-2:])
 
     width = max(len(label(n)) for n in args.agents + args.opponents)
     print(f"{'agent':<{width}}  {'opponent':<{width}}  {'game pts/game':>15}  {'win':>6}  {'leading':>7}  {'second':>6}")

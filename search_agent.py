@@ -1,14 +1,23 @@
-"""A Snapszer player that calculates instead of learning.
+"""Snapszer players that calculate their moves.
 
-Perfect Information Monte Carlo search: deal the cards we cannot see in many plausible
-ways, solve each resulting open-card game exactly, and play the move with the best average
-game points. Once the talon is empty the opponent's hand is known, so play is perfect.
+Both deal the cards they cannot see in many plausible ways, score every move in each deal,
+and prefer the move with the best average game points. Once the talon is empty the
+opponent's hand is known, so from there both play perfectly.
+
+search_policy   solves each deal exactly, as if everybody saw all cards. Needs no network,
+                but overrates plans that rely on seeing them, closing the talon above all.
+rollout_policy  plays each deal out with a trained agent moving for both sides, each side
+                seeing only its own cards. Improves on the agent it is given.
 
 The solver plays by the rules in snapszer_base.py; test_search.py checks that they agree.
 The one shortcut: whoever can exchange the trump jack always does.
 """
+import copy
+
 import numpy as np
 from numba import int64, njit, prange
+
+import torch
 
 from snapszer_base import (
     CLOSE_MIN_ABOVE_TRUMP, CLOSE_TALON_ACTION, EXCHANGE_TRUMP_ACTION, NUM_CARDS, TOTAL_ACTIONS,
@@ -87,7 +96,7 @@ def solve(hm, ho, pm, po, tm, to, idx, up, closer, trump, stock, alpha, beta, ke
     key = np.uint64(
         hm | (ho << 20) | (pm << 40) | (po << 47) | (tm << 54) | (to << 55) | (closer << 56)
         | (idx << 58) | (int(up == jack) << 62)) + np.uint64(1)
-    slot = np.int64((key * _MULT) >> np.uint64(64 - TT_BITS))
+    slot = np.int64((key * _MULT) >> np.uint64(40)) & (len(keys) - 1)
     if keys[slot] == key:
         lo, hi = bounds[slot, 0], bounds[slot, 1]
         if lo >= beta or lo == hi:
@@ -263,6 +272,17 @@ def _evaluate(views, seeds, worlds, out):
         out[g] /= n
 
 
+@njit(parallel=True)
+def _solve_drawn(positions, out):
+    """Value for the leader of positions with an empty, unclosed talon."""
+    for g in prange(len(positions)):
+        hm, ho, pm, po, tm, to, trump = positions[g]
+        keys = np.zeros(1 << 10, dtype=np.uint64)
+        bounds = np.empty((1 << 10, 2), dtype=np.int8)
+        out[g] = solve(hm, ho, pm, po, tm, to, STOCK, trump * 5, 0, trump, np.zeros(STOCK, dtype=np.uint8),
+                       -3, 3, keys, bounds)
+
+
 def view(s):
     """Everything the player to move knows, as numbers. Hidden cards must never be read here."""
     me, opp = s.current_player, 1 - s.current_player
@@ -304,5 +324,106 @@ def search_policy(worlds=30, seed=0):
         best = (values + tie_break).argmax(axis=1)
         return [EXCHANGE_TRUMP_ACTION if row[EXCHANGE_TRUMP_ACTION] > ILLEGAL else int(a)
                 for row, a in zip(values, best)]
+
+    return policy
+
+
+def _in_drawn_endgame(s):
+    return s.talon_empty() and not s.closed and s.trick_cards[0] is None
+
+
+def _imagine(s, opp_hand, stock):
+    """A copy of s in which the hidden cards are the given ones."""
+    c = copy.copy(s)
+    opp = 1 - s.current_player
+    c.hands = [list(h) for h in s.hands]
+    c.hands[opp] = [i for i in range(NUM_CARDS) if opp_hand >> i & 1]
+    c.hand_masks = list(s.hand_masks)
+    c.hand_masks[opp] = int(opp_hand)
+    c.stock = [int(x) for x in stock]
+    c.marriages_scored = [dict(m) for m in s.marriages_scored]
+    for name in ("trick_cards", "points", "tricks_won", "known_cards_mask", "impossible_cards_mask"):
+        setattr(c, name, list(getattr(s, name)))
+    return c
+
+
+def _play_out(games, agent_move):
+    """Play all games to the end. Returns game points for player 0."""
+    live = games
+    while live:
+        live = [g for g in live if not g.is_terminal() and not _in_drawn_endgame(g)]
+        if live:
+            for g, a in zip(live, agent_move(live)):
+                g.apply_action(a)
+    result = np.array([g.returns()[0] for g in games])
+    drawn = [i for i, g in enumerate(games) if not g.is_terminal()]
+    if drawn:
+        rows = []
+        for i in drawn:
+            g, me = games[i], games[i].leader
+            rows.append([g.hand_masks[me], g.hand_masks[1 - me], g.points[me], g.points[1 - me],
+                         g.tricks_won[me] > 0, g.tricks_won[1 - me] > 0, g.trump])
+        values = np.zeros(len(rows), dtype=np.int64)
+        _solve_drawn(np.array(rows, dtype=np.int64), values)
+        result[drawn] = [v if games[i].leader == 0 else -v for i, v in zip(drawn, values)]
+    return result
+
+
+def rollout_policy(agent, worlds=30, prior=0.1, device="cpu", seed=0):
+    """Play each move out in `worlds` sampled deals, with `agent` moving for both sides.
+
+    `prior` is how much we trust the agent's own preference, in game points per factor e of
+    probability. It keeps sampling noise from overruling the agent on close calls.
+    """
+    # Imported here because benchmark.py builds these policies itself.
+    from benchmark import agent_policy, legal_mask
+
+    rng = np.random.default_rng(seed)
+    agent_move = agent_policy(agent, device, seed)
+    exact = search_policy(worlds=1, seed=seed)
+
+    @torch.no_grad()
+    def log_probs(states):
+        obs = np.array([s.observation_tensor(s.current_player) for s in states], dtype=np.float32)
+        dist = agent.action_distribution(
+            torch.from_numpy(obs).to(device), torch.from_numpy(legal_mask(states)).to(device))
+        return dist.logits.cpu().numpy()
+
+    def policy(states):
+        actions = [None] * len(states)
+        solvable = [i for i, s in enumerate(states) if s.talon_empty() and not s.closed]
+        if solvable:
+            for i, a in zip(solvable, exact([states[i] for i in solvable])):
+                actions[i] = a
+        open_ = [i for i, a in enumerate(actions) if a is None]
+        if not open_:
+            return actions
+
+        games, owner = [], []
+        for i in open_:
+            s, legal = states[i], states[i].legal_actions()
+            if len(legal) == 1:
+                actions[i] = legal[0]
+                continue
+            v = np.array(view(s), dtype=np.int64)
+            xorshift = np.array([rng.integers(1, 2**63)], dtype=np.uint64)
+            stock = np.array(s.stock, dtype=np.uint8)
+            for _ in range(worlds):
+                hand = _deal(v, xorshift, stock)
+                for a in legal:  # every move is tried in the same deals
+                    g = _imagine(s, hand, stock)
+                    g.apply_action(a)
+                    games.append(g)
+                    owner.append((i, a))
+        if games:
+            totals = np.zeros((len(states), TOTAL_ACTIONS))
+            np.add.at(totals, tuple(np.array(owner).T), _play_out(games, agent_move))
+            chosen = sorted({i for i, _ in owner})
+            for i, logp in zip(chosen, log_probs([states[i] for i in chosen])):
+                sign = 1 if states[i].current_player == 0 else -1
+                legal = states[i].legal_actions()
+                score = sign * totals[i, legal] / worlds + prior * logp[legal]
+                actions[i] = legal[int(score.argmax())]
+        return actions
 
     return policy
