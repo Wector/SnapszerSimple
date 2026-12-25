@@ -50,22 +50,36 @@ def test_update_ratio_starts_at_one(train):
     agent = Agent(16)
     obs, mask = batch(random_states(300))
     dist = agent.action_distribution(obs, mask)
-    action = train.explore_talon_close(dist.sample(), mask, 0.5)
+    action, _ = train.explore_talon_close(dist, mask, 0.5)
     _, new_logprob, _, _ = agent.get_action_and_value(obs, mask, action)
     assert (action == CLOSE_TALON_ACTION).sum() > 10
     assert torch.allclose(new_logprob, dist.log_prob(action))
     assert (new_logprob > -50).all()  # an illegal move would be about -1e9
 
 
-def test_forced_close_only_when_legal_and_never_replaces_exchange(train):
-    _, mask = batch(random_states(300))
-    action = torch.where(mask[:, EXCHANGE_TRUMP_ACTION], EXCHANGE_TRUMP_ACTION, mask.int().argmax(1))
-    forced = train.explore_talon_close(action, mask, 1.0)
-    exchanging = action == EXCHANGE_TRUMP_ACTION
-    assert exchanging.any()
-    assert (forced[exchanging] == EXCHANGE_TRUMP_ACTION).all()
-    assert ((forced == CLOSE_TALON_ACTION) == (mask[:, CLOSE_TALON_ACTION] & ~exchanging)).all()
-    assert (train.explore_talon_close(action, mask, 0.0) == action).all()
+def test_forced_closes_are_weighted_back_to_the_policy(train):
+    """Averaging with the weights must give the policy's own probabilities."""
+    torch.manual_seed(0)
+    state = next(s for s in random_states(2000)
+                 if {CLOSE_TALON_ACTION, EXCHANGE_TRUMP_ACTION} <= set(s.legal_actions()))
+    n = 200_000
+    obs, mask = batch([state])
+    dist = Agent(16).action_distribution(obs.expand(n, -1), mask.expand(n, -1))
+    action, weight = train.explore_talon_close(dist, mask.expand(n, -1), 0.3)
+    estimate = torch.zeros(22).index_add_(0, action, weight.detach()) / n
+    assert (action == CLOSE_TALON_ACTION).float().mean() > dist.probs[0, CLOSE_TALON_ACTION] + 0.1
+    assert torch.allclose(estimate, dist.probs[0], atol=0.01)
+
+
+def test_no_forcing_changes_nothing(train):
+    obs, mask = batch(random_states(300))
+    dist = Agent(16).action_distribution(obs, mask)
+    torch.manual_seed(0)
+    plain = dist.sample()
+    torch.manual_seed(0)
+    action, weight = train.explore_talon_close(dist, mask, 0.0)
+    assert torch.equal(action, plain)
+    assert (weight == 1).all()
 
 
 def test_observation_has_both_trick_counts():

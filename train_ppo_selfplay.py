@@ -26,8 +26,9 @@ def parse_args():
     parser.add_argument("--load-model", type=str, default="", help="Path to model checkpoint to load")
     parser.add_argument("--device", type=str, default="cuda", help="cuda, or cpu for small test runs")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (default: different every run)")
-    parser.add_argument("--force-close-prob", type=float, default=0.2,
+    parser.add_argument("--force-close-prob", type=float, default=0.0,
                         help="Chance of trying a talon close when it is legal; fades to 0 halfway through training")
+    parser.add_argument("--minibatches", type=int, default=4, help="Gradient steps per pass over the data")
     args = parser.parse_args()
     return args
 
@@ -53,7 +54,7 @@ NUM_STEPS = 128
 NUM_ENVS = args.num_envs
 TOTAL_TIMESTEPS = args.total_timesteps if not args.benchmark else NUM_ENVS * NUM_STEPS * 5 # 5 updates for benchmark
 UPDATE_EPOCHS = 4
-MINIBATCH_SIZE = (NUM_ENVS * NUM_STEPS) // 4 # Auto-scale minibatch
+MINIBATCH_SIZE = (NUM_ENVS * NUM_STEPS) // args.minibatches # Auto-scale minibatch
 GAMMA = 0.99
 GAE_LAMBDA = 0.95
 CLIP_COEF = 0.2
@@ -67,14 +68,26 @@ def opponent_policy_fn(obs_tensor, mask_tensor):
         return latest_agent.action_distribution(obs_tensor, mask_tensor).sample()
 
 
-def explore_talon_close(action, legal_masks, prob):
-    """Swap some moves for a talon close, which the agent would otherwise almost never try.
+def explore_talon_close(dist, legal_masks, prob):
+    """Sample moves, but with chance `prob` close the talon instead when that is legal.
 
     A trump exchange is left alone: we want to encourage that too.
+
+    Returns (action, weight). The weight is pi(action) / (chance of playing it with forcing).
+    The policy loss must be multiplied by it. Without it, forced closes count as if the agent
+    kept choosing them, and one bad close after another drives that logit to -30 and
+    damages the rest of the network.
     """
-    can_close = legal_masks[:, CLOSE_TALON_ACTION] & (action != EXCHANGE_TRUMP_ACTION)
-    force = can_close & (torch.rand(len(action), device=action.device) < prob)
-    return torch.where(force, CLOSE_TALON_ACTION, action)
+    action = dist.sample()
+    prob = prob * legal_masks[:, CLOSE_TALON_ACTION].float()
+    force = (action != EXCHANGE_TRUMP_ACTION) & (torch.rand_like(prob) < prob)
+    action = torch.where(force, CLOSE_TALON_ACTION, action)
+
+    pi_close, pi_exchange = dist.probs[:, CLOSE_TALON_ACTION], dist.probs[:, EXCHANGE_TRUMP_ACTION]
+    close_weight = pi_close / (pi_close + prob * (1 - pi_close - pi_exchange)).clamp_min(1e-12)
+    weight = torch.where(action == CLOSE_TALON_ACTION, close_weight,
+                         torch.where(action == EXCHANGE_TRUMP_ACTION, 1.0, 1 / (1 - prob).clamp_min(1e-12)))
+    return action, weight
 
 class MetricsLogger:
     def __init__(self, log_path):
@@ -237,6 +250,7 @@ def train():
     legal_masks = torch.zeros((NUM_STEPS, NUM_ENVS, TOTAL_ACTIONS), dtype=torch.bool).to(device)
     actions = torch.zeros((NUM_STEPS, NUM_ENVS), dtype=torch.long).to(device)
     logprobs = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
+    weights = torch.ones((NUM_STEPS, NUM_ENVS)).to(device)
     rewards = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
     dones = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
     values = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
@@ -276,7 +290,7 @@ def train():
             
             with torch.no_grad():
                 dist = agent.action_distribution(next_obs, current_masks)
-                action = explore_talon_close(dist.sample(), current_masks, force_close_prob)
+                action, weights[step] = explore_talon_close(dist, current_masks, force_close_prob)
                 # Must be the log-prob of the move we really play, so take it after exploring
                 logprob = dist.log_prob(action)
                 value = agent.get_value(next_obs)
@@ -314,6 +328,7 @@ def train():
         # Flatten the batch
         b_obs = obs.reshape((-1, OBSERVATION_SIZE))
         b_logprobs = logprobs.reshape(-1)
+        b_weights = weights.reshape(-1)
         b_actions = actions.reshape(-1)
         b_legal_masks = legal_masks.reshape((-1, TOTAL_ACTIONS))
         b_advantages = advantages.reshape(-1)
@@ -344,7 +359,7 @@ def train():
 
                 pg_loss1 = -mb_advantages * ratio
                 pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - CLIP_COEF, 1 + CLIP_COEF)
-                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+                pg_loss = (torch.max(pg_loss1, pg_loss2) * b_weights[mb_inds]).mean()
 
                 newvalue = newvalue.view(-1)
                 v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
