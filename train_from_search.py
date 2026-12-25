@@ -6,7 +6,10 @@ Each iteration:
   2. The network moves towards the better moves.
   3. The new network drives the search in the next iteration.
 
-    python train_from_search.py --model models/snapszer_v6_forced_hard/final.pt --exp-name snapszer_v7_search
+    python train_from_search.py --model models/snapszer_v7_search/final.pt --exp-name snapszer_v8_search
+
+models/snapszer_v7_search was trained this way from snapszer_v6_forced_hard, with
+--iterations 12 --games 19200.
 
 Playing runs on all CPU cores; the GPU, if there is one, only does step 2. The critic is
 not trained, because neither the search nor the benchmark uses it.
