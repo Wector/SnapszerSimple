@@ -2,22 +2,17 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import numpy as np
-import gymnasium as gym
-from torch.distributions.categorical import Categorical
-from snapszer_gym import SnapszerGymEnv
-from snapszer_base import TOTAL_ACTIONS, OBSERVATION_SIZE
-import time
-import os
-
 import argparse
+import json
+import os
+import random
+import time
 
-# --- STRICT GPU CHECK ---
-if not torch.cuda.is_available():
-    raise RuntimeError("CRITICAL ERROR: GPU not detected! This script requires a CUDA-capable GPU (like your RTX 4090) to run. Aborting.")
-
-print(f"GPU Detected: {torch.cuda.get_device_name(0)}")
-device = torch.device("cuda")
-# ------------------------
+from benchmark import agent_policy, legal_mask, play_match, rule_policy
+from ppo_agent import Agent, load_agent, save_agent
+from snapszer_base import TOTAL_ACTIONS, OBSERVATION_SIZE, EXCHANGE_TRUMP_ACTION, CLOSE_TALON_ACTION
+from snapszer_gym import SnapszerGymEnv
+from snapszer_vector_env import SnapszerBatchedEnv
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -29,10 +24,28 @@ def parse_args():
     parser.add_argument("--exp-name", type=str, default="snapszer_ppo", help="Experiment name for saving models")
     parser.add_argument("--save-freq", type=int, default=50, help="Save model every N updates")
     parser.add_argument("--load-model", type=str, default="", help="Path to model checkpoint to load")
+    parser.add_argument("--device", type=str, default="cuda", help="cuda, or cpu for small test runs")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed (default: different every run)")
+    parser.add_argument("--force-close-prob", type=float, default=0.2,
+                        help="Chance of trying a talon close when it is legal; fades to 0 halfway through training")
     args = parser.parse_args()
     return args
 
 args = parse_args()
+
+# --- STRICT GPU CHECK ---
+if args.device.startswith("cuda") and not torch.cuda.is_available():
+    raise RuntimeError("CRITICAL ERROR: GPU not detected! Training needs a CUDA-capable GPU (like your RTX 4090). "
+                       "Use --device cpu only for small test runs. Aborting.")
+device = torch.device(args.device)
+if device.type == "cuda":
+    print(f"GPU Detected: {torch.cuda.get_device_name(device)}")
+# ------------------------
+
+if args.seed is not None:
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
 
 # Hyperparameters
 LEARNING_RATE = 2.5e-4
@@ -48,67 +61,20 @@ ENT_COEF = 0.02
 VF_COEF = 0.5
 MAX_GRAD_NORM = 0.5
 
-class Agent(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.critic = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, args.hidden_size),
-            nn.Tanh(),
-            nn.Linear(args.hidden_size, args.hidden_size),
-            nn.Tanh(),
-            nn.Linear(args.hidden_size, 1),
-        )
-        self.actor = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, args.hidden_size),
-            nn.Tanh(),
-            nn.Linear(args.hidden_size, args.hidden_size),
-            nn.Tanh(),
-            nn.Linear(args.hidden_size, TOTAL_ACTIONS),
-        )
-
-    def get_value(self, x):
-        return self.critic(x)
-
-    def get_action_and_value(self, x, action=None, legal_actions_mask=None):
-        logits = self.actor(x)
-        
-        # Action Masking: Set illegal actions to -inf
-        if legal_actions_mask is not None:
-            logits = logits.masked_fill(legal_actions_mask == 0, -1e9)
-
-        probs = Categorical(logits=logits)
-        if action is None:
-            action = probs.sample()
-        return action, probs.log_prob(action), probs.entropy(), self.critic(x)
-
-from snapszer_vector_env import SnapszerBatchedEnv
-from snapszer_gym import SnapszerGymEnv
-
 def opponent_policy_fn(obs_tensor, mask_tensor):
-    # Batched inference function
-    # obs_tensor: (batch, obs_size)
-    # mask_tensor: (batch, actions)
-    global latest_agent
-    
-    # If no agent yet, random actions
-    if latest_agent is None:
-        # We need to return random valid actions
-        # This is a bit tricky on GPU efficiently without an agent
-        # Let's just use a simple CPU fallback or a dummy agent?
-        # Actually, let's just wait for first update or initialize agent before loop.
-        # But for now, let's assume latest_agent is initialized at start of train()
-        pass
-
+    """The opponent is the current agent itself (self-play)."""
     with torch.no_grad():
-        logits = latest_agent.actor(obs_tensor)
-        logits = logits.masked_fill(~mask_tensor, -1e9)
-        probs = Categorical(logits=logits)
-        action = probs.sample()
-        
-    return action
+        return latest_agent.action_distribution(obs_tensor, mask_tensor).sample()
 
-import json
-from snapszer_base import cid_suit, cid_rank, trick_winner, SUITS, RANK_STRENGTH
+
+def explore_talon_close(action, legal_masks, prob):
+    """Swap some moves for a talon close, which the agent would otherwise almost never try.
+
+    A trump exchange is left alone: we want to encourage that too.
+    """
+    can_close = legal_masks[:, CLOSE_TALON_ACTION] & (action != EXCHANGE_TRUMP_ACTION)
+    force = can_close & (torch.rand(len(action), device=action.device) < prob)
+    return torch.where(force, CLOSE_TALON_ACTION, action)
 
 class MetricsLogger:
     def __init__(self, log_path):
@@ -121,7 +87,10 @@ class MetricsLogger:
             f.write(json.dumps(metrics) + "\n")
 
 def evaluate_detailed(agent, update_step, num_games=100):
-    """Evaluates the agent against a random opponent and collects detailed metrics."""
+    """Plays a random opponent for detailed metrics, and the rule bot for the strength score.
+
+    The agent leads the first trick in half of the games.
+    """
     wins = 0
     draws = 0
     losses = 0
@@ -143,13 +112,12 @@ def evaluate_detailed(agent, update_step, num_games=100):
     
     # Create a separate env for evaluation
     def random_opp(obs, legal):
-        import random
         return random.choice(legal)
         
     env = SnapszerGymEnv(opponent_policy=random_opp)
     
-    for _ in range(num_games):
-        obs, info = env.reset()
+    for game in range(num_games):
+        obs, info = env.reset(options={"controlled_player": game % 2})
         done = False
         talon_closed_in_this_game = False
         
@@ -162,18 +130,14 @@ def evaluate_detailed(agent, update_step, num_games=100):
             is_responder = (env.state.leader != env.controlled_player)
             
             obs_tensor = torch.tensor(obs, dtype=torch.float32).to(device).unsqueeze(0)
-            legal = info["legal_actions"]
-            mask = torch.zeros((1, TOTAL_ACTIONS)).to(device)
-            for act in legal:
-                mask[0, act] = 1.0
-                
+            mask = torch.from_numpy(legal_mask([env.state])).to(device)
+            
             with torch.no_grad():
-                action, _, _, _ = agent.get_action_and_value(obs_tensor, legal_actions_mask=mask)
+                action, _, _, _ = agent.get_action_and_value(obs_tensor, mask)
                 
             act_val = action.item()
             
             # Track special actions
-            from snapszer_base import EXCHANGE_TRUMP_ACTION, CLOSE_TALON_ACTION
             if act_val == EXCHANGE_TRUMP_ACTION:
                 trump_exchanges += 1
             elif act_val == CLOSE_TALON_ACTION:
@@ -221,8 +185,13 @@ def evaluate_detailed(agent, update_step, num_games=100):
                     
     win_rate = (wins / (wins + draws + losses)) * 100 if (wins + draws + losses) > 0 else 0
     
+    vs_rule = play_match(agent_policy(agent, device), rule_policy, deals=500)
+
     metrics = {
         "update": update_step,
+        "rule_game_points": vs_rule.game_points,
+        "rule_game_points_ci": vs_rule.game_points_ci,
+        "rule_win_rate": vs_rule.win_rate * 100,
         "win_rate": win_rate,
         "wins": wins,
         "losses": losses,
@@ -249,12 +218,11 @@ def train():
     os.makedirs(model_dir, exist_ok=True)
     
     # Initialize Agent
-    agent = Agent().to(device)
-    
-    # Load checkpoint if requested
     if args.load_model:
         print(f"Loading model from {args.load_model}...")
-        agent.load_state_dict(torch.load(args.load_model))
+        agent = load_agent(args.load_model, device)
+    else:
+        agent = Agent(args.hidden_size).to(device)
         
     latest_agent = agent # Initialize immediately so opponent has a policy
     
@@ -266,7 +234,8 @@ def train():
     
     # Storage
     obs = torch.zeros((NUM_STEPS, NUM_ENVS, OBSERVATION_SIZE)).to(device)
-    actions = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
+    legal_masks = torch.zeros((NUM_STEPS, NUM_ENVS, TOTAL_ACTIONS), dtype=torch.bool).to(device)
+    actions = torch.zeros((NUM_STEPS, NUM_ENVS), dtype=torch.long).to(device)
     logprobs = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
     rewards = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
     dones = torch.zeros((NUM_STEPS, NUM_ENVS)).to(device)
@@ -284,15 +253,18 @@ def train():
     metrics_logger = MetricsLogger(os.path.join(model_dir, "metrics.jsonl"))
 
     print(f"Starting training loop on {device}...")
-    print(f"{'Update':<8} | {'SPS':<8} | {'Win Rate (vs Rnd)':<18} | {'Loss':<8}")
-    print("-" * 50)
+    print(f"{'Update':<8} | {'SPS':<8} | {'Win Rate (vs Rnd)':<18} | {'Pts/game (vs Rule)':<18} | {'Loss':<8}")
+    print("-" * 72)
     
-    for update in range(1, TOTAL_TIMESTEPS // (NUM_STEPS * NUM_ENVS) + 1):
+    num_updates = TOTAL_TIMESTEPS // (NUM_STEPS * NUM_ENVS)
+    for update in range(1, num_updates + 1):
         latest_agent = agent 
         
-        frac = 1.0 - (update - 1.0) / (TOTAL_TIMESTEPS // (NUM_STEPS * NUM_ENVS))
+        frac = 1.0 - (update - 1.0) / num_updates
         lrnow = frac * LEARNING_RATE
         optimizer.param_groups[0]["lr"] = lrnow
+        # frac runs from 1 to 0, so this reaches 0 at the halfway point
+        force_close_prob = args.force_close_prob * max(0.0, 2.0 * frac - 1.0)
 
         for step in range(0, NUM_STEPS):
             obs[step] = next_obs
@@ -300,28 +272,14 @@ def train():
             
             # Get legal actions mask directly from infos (it's a tensor now!)
             current_masks = infos["legal_actions_mask"]
+            legal_masks[step] = current_masks
             
             with torch.no_grad():
-                action, logprob, _, value = agent.get_action_and_value(next_obs, legal_actions_mask=current_masks)
-                
-                # DEBUG: FORCE TALON CLOSE with 30% probability if available
-                # This acts as a targeted exploration boost for this specific action
-                force_indices = (current_masks[:, 21] == 1).nonzero(as_tuple=True)[0]
-                if len(force_indices) > 0:
-                    # Create a mask for 20% probability
-                    probs = torch.rand(len(force_indices)).to(device)
-                    to_force = force_indices[probs < 0.2]
-                    
-                    # PROTECT EXCHANGE: If agent chose EXCHANGE (20), do NOT force close
-                    # We want to encourage exchange, not punish it
-                    if len(to_force) > 0:
-                        # Filter out indices where agent chose 20
-                        current_actions = action[to_force]
-                        to_force = to_force[current_actions != 20]
-                        
-                        if len(to_force) > 0:
-                            action[to_force] = 21
-                    
+                dist = agent.action_distribution(next_obs, current_masks)
+                action = explore_talon_close(dist.sample(), current_masks, force_close_prob)
+                # Must be the log-prob of the move we really play, so take it after exploring
+                logprob = dist.log_prob(action)
+                value = agent.get_value(next_obs)
                 values[step] = value.flatten()
             
             actions[step] = action
@@ -357,6 +315,7 @@ def train():
         b_obs = obs.reshape((-1, OBSERVATION_SIZE))
         b_logprobs = logprobs.reshape(-1)
         b_actions = actions.reshape(-1)
+        b_legal_masks = legal_masks.reshape((-1, TOTAL_ACTIONS))
         b_advantages = advantages.reshape(-1)
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
@@ -369,7 +328,8 @@ def train():
                 end = start + MINIBATCH_SIZE
                 mb_inds = b_inds[start:end]
 
-                _, newlogprob, entropy, newvalue = agent.get_action_and_value(b_obs[mb_inds], b_actions.long()[mb_inds])
+                _, newlogprob, entropy, newvalue = agent.get_action_and_value(
+                    b_obs[mb_inds], b_legal_masks[mb_inds], b_actions[mb_inds])
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()
 
@@ -408,26 +368,27 @@ def train():
         sps = int((NUM_STEPS * NUM_ENVS) / (time.time() - start_time))
         
         # Evaluation
-        win_rate_str = "-"
+        win_rate_str = rule_str = "-"
         if update % args.eval_freq == 0:
             metrics = evaluate_detailed(agent, update, num_games=100)
             metrics_logger.log(metrics)
             win_rate_str = f"{metrics['win_rate']:.1f}%"
+            rule_str = f"{metrics['rule_game_points']:+.2f} ± {metrics['rule_game_points_ci']:.2f}"
             
         # Checkpointing
         if update % args.save_freq == 0:
             save_path = os.path.join(model_dir, f"agent_{update}.pt")
             latest_path = os.path.join(model_dir, "latest.pt")
-            torch.save(agent.state_dict(), save_path)
-            torch.save(agent.state_dict(), latest_path)
+            save_agent(agent, save_path)
+            save_agent(agent, latest_path)
             # print(f"Model saved to {save_path}") # Optional: keep output clean
             
-        print(f"{update:<8} | {sps:<8} | {win_rate_str:<18} | {loss.item():.4f}")
+        print(f"{update:<8} | {sps:<8} | {win_rate_str:<18} | {rule_str:<18} | {loss.item():.4f}")
         start_time = time.time()
 
     # Final save
     final_path = os.path.join(model_dir, "final.pt")
-    torch.save(agent.state_dict(), final_path)
+    save_agent(agent, final_path)
     print(f"Final model saved to {final_path}")
     
     # envs.close() # BatchedEnv might not have close()

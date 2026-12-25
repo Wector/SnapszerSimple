@@ -1,42 +1,8 @@
 import torch
-import torch.nn as nn
-import numpy as np
-from torch.distributions.categorical import Categorical
-from snapszer_base import SnapszerState, TOTAL_ACTIONS, OBSERVATION_SIZE, card_str
+from ppo_agent import load_agent
+from snapszer_base import SnapszerState, TOTAL_ACTIONS, card_str
 import argparse
 import os
-
-# --- Re-define Agent Architecture (Must match training) ---
-# Ideally this should be imported, but for standalone script we can duplicate or import if refactored.
-# We will assume the structure from train_ppo_selfplay.py
-# We need to know hidden size. We'll add it as arg.
-
-class Agent(nn.Module):
-    def __init__(self, hidden_size=1024):
-        super().__init__()
-        self.critic = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, 1),
-        )
-        self.actor = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, TOTAL_ACTIONS),
-        )
-
-    def get_action_and_value(self, x, action=None, legal_actions_mask=None):
-        logits = self.actor(x)
-        if legal_actions_mask is not None:
-            logits = logits.masked_fill(legal_actions_mask == 0, -1e9)
-        probs = Categorical(logits=logits)
-        if action is None:
-            action = probs.sample()
-        return action, probs.log_prob(action), probs.entropy(), self.critic(x)
 
 def safe_card_str(cid):
     if cid is None: return "None"
@@ -102,14 +68,11 @@ def get_human_action(state, human_player_id):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, required=True, help="Path to model .pt file")
-    parser.add_argument("--hidden-size", type=int, default=1024, help="Hidden size of the model")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
     print(f"Loading model from {args.model}...")
-    agent = Agent(hidden_size=args.hidden_size).to(args.device)
-    agent.load_state_dict(torch.load(args.model, map_location=args.device))
-    agent.eval()
+    agent = load_agent(args.model, args.device).eval()
     
     human_player = 0
     state = SnapszerState.new()
@@ -135,7 +98,7 @@ def main():
                 mask[0, act] = 1.0
             
             with torch.no_grad():
-                action_tensor, _, _, _ = agent.get_action_and_value(obs, legal_actions_mask=mask)
+                action_tensor, _, _, _ = agent.get_action_and_value(obs, mask)
                 action = action_tensor.item()
             
             print(f"\nAgent chose action: {action}") # Improve description later

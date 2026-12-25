@@ -31,7 +31,8 @@ class SnapszerGymEnv(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         self.state = SnapszerState.new(seed=seed)
-        self.controlled_player = 0 # We can randomize this if we want to train as P1 too
+        # Player 0 leads the first trick. Pass options={"controlled_player": 1} to play second.
+        self.controlled_player = (options or {}).get("controlled_player", 0)
         
         # If it's not our turn, opponent plays
         self._process_opponent_turns()

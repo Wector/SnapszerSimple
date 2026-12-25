@@ -217,6 +217,7 @@ class SnapszerState:
         opponent = 1 - player
         values[68] = self.points[player] / 120.0
         values[69] = self.points[opponent] / 120.0
+        values[70] = self.tricks_won[player] / float(TRICKS_PER_GAME)
         values[71] = self.tricks_won[opponent] / float(TRICKS_PER_GAME)
         values[72] = 1.0 if self.current_player == player else 0.0
         values[73] = 1.0 if self.leader == player else 0.0

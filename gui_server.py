@@ -1,6 +1,4 @@
 import torch
-import torch.nn as nn
-from torch.distributions.categorical import Categorical
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -12,37 +10,10 @@ import json
 from typing import List, Optional, Dict
 
 # Import game logic
+from ppo_agent import Agent, load_agent
 from snapszer_base import SnapszerState, TOTAL_ACTIONS, OBSERVATION_SIZE, card_str, card_id, SUIT_NAMES, RANK_NAMES, EXCHANGE_TRUMP_ACTION, CLOSE_TALON_ACTION, NUM_CARDS
 
 app = FastAPI()
-
-# --- Agent Architecture (Must match training) ---
-class Agent(nn.Module):
-    def __init__(self, hidden_size=1024):
-        super().__init__()
-        self.critic = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, 1),
-        )
-        self.actor = nn.Sequential(
-            nn.Linear(OBSERVATION_SIZE, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, hidden_size),
-            nn.Tanh(),
-            nn.Linear(hidden_size, TOTAL_ACTIONS),
-        )
-
-    def get_action_and_value(self, x, action=None, legal_actions_mask=None):
-        logits = self.actor(x)
-        if legal_actions_mask is not None:
-            logits = logits.masked_fill(legal_actions_mask == 0, -1e9)
-        probs = Categorical(logits=logits)
-        if action is None:
-            action = probs.sample()
-        return action, probs.log_prob(action), probs.entropy(), self.critic(x)
 
 # --- Global State ---
 class GameContext:
@@ -180,8 +151,7 @@ async def new_game():
             mtime = os.path.getmtime(ctx.model_path)
             if mtime > ctx.model_mtime:
                 print(f"Model file changed. Reloading from {ctx.model_path}...")
-                state_dict = torch.load(ctx.model_path, map_location=ctx.device)
-                ctx.agent.load_state_dict(state_dict)
+                ctx.agent = load_agent(ctx.model_path, ctx.device).eval()
                 ctx.model_mtime = mtime
                 print("Model reloaded successfully.")
         except Exception as e:
@@ -238,7 +208,7 @@ async def agent_step():
         mask[0, act] = 1.0
     
     with torch.no_grad():
-        action_tensor, _, _, _ = ctx.agent.get_action_and_value(obs, legal_actions_mask=mask)
+        action_tensor, _, _, _ = ctx.agent.get_action_and_value(obs, mask)
         action = action_tensor.item()
     
     apply_action_with_tracking(action)
@@ -320,8 +290,7 @@ def start_server(model_path: str, hidden_size: int, device: str, port: int):
     # Load model - handle potential map_location issues
     if os.path.exists(model_path):
         try:
-            state_dict = torch.load(model_path, map_location=device)
-            ctx.agent.load_state_dict(state_dict)
+            ctx.agent = load_agent(model_path, device)
             ctx.model_mtime = os.path.getmtime(model_path)
             print(f"Successfully loaded model from {model_path}")
         except Exception as e:
