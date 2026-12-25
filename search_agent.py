@@ -20,7 +20,7 @@ from numba import int64, njit, prange
 import torch
 
 from snapszer_base import (
-    CLOSE_MIN_ABOVE_TRUMP, CLOSE_TALON_ACTION, EXCHANGE_TRUMP_ACTION, NUM_CARDS, TOTAL_ACTIONS,
+    CLOSE_MIN_ABOVE_TRUMP, CLOSE_TALON_ACTION, EXCHANGE_TRUMP_ACTION, NUM_CARDS, SnapszerState, TOTAL_ACTIONS,
 )
 
 # No cache=True on the functions below: numba 0.68 crashes when it loads functions that call
@@ -299,6 +299,15 @@ def view(s):
     possible = unseen & ~s.impossible_cards_mask[opp]
     return [s.hand_masks[me], s.points[me], s.points[opp], int(s.tricks_won[me] > 0), int(s.tricks_won[opp] > 0),
             s.stock_idx, s.trump_card, closer, s.trump, lead, known, possible, unseen, len(s.hands[opp])]
+
+
+def compile_solver():
+    """Compile now (10 to 15 seconds) rather than during the first moves."""
+    _evaluate(np.array([view(SnapszerState.new(0))], dtype=np.int64), np.ones(1, dtype=np.uint64), 1,
+              np.zeros((1, TOTAL_ACTIONS)))
+    _solve_drawn(np.zeros((0, 7), dtype=np.int64), np.zeros(0, dtype=np.int64))
+    _deal(np.array(view(SnapszerState.new(0)), dtype=np.int64), np.ones(1, dtype=np.uint64),
+          np.zeros(STOCK, dtype=np.uint8))
 
 
 def evaluate(states, worlds, seed=0):

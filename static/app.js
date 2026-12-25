@@ -27,6 +27,7 @@ const els = {
     modalTitle: document.getElementById('modal-title'),
     modalMessage: document.getElementById('modal-message'),
     btnRestart: document.getElementById('btn-restart'),
+    opponentSelect: document.getElementById('opponent-select'),
 };
 
 // Constants
@@ -42,7 +43,38 @@ async function init() {
     els.btnExchange.addEventListener('click', () => sendAction(20)); // 20 = Exchange
     els.btnClose.addEventListener('click', () => sendAction(21)); // 21 = Close
 
+    els.opponentSelect.addEventListener('change', changeOpponent);
+
+    await showOpponent();
     await fetchState();
+}
+
+async function showOpponent() {
+    try {
+        const res = await fetch(`${API_URL}/opponent`);
+        const data = await res.json();
+        els.opponentSelect.value = data.opponent;
+        for (const option of els.opponentSelect.options) {
+            option.disabled = !data.available.includes(option.value);
+        }
+    } catch (e) {
+        console.error("Failed to fetch opponent", e);
+    }
+}
+
+async function changeOpponent() {
+    try {
+        const res = await fetch(`${API_URL}/opponent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ opponent: els.opponentSelect.value })
+        });
+        if (!res.ok) throw new Error((await res.json()).detail);
+        els.statusMessage.textContent = "Opponent changed, from its next move.";
+    } catch (e) {
+        console.error("Failed to change opponent", e);
+        await showOpponent();
+    }
 }
 
 async function fetchState() {
@@ -132,6 +164,7 @@ async function handleStateUpdate(state) {
 
     if (state.terminal) {
         isProcessing = false;
+        showGameOver(state);
         return;
     }
 
@@ -271,11 +304,6 @@ function render(state) {
     const myTurn = state.current_player === 0 && !isProcessing;
     els.btnExchange.disabled = !myTurn || !state.legal_actions.includes(20);
     els.btnClose.disabled = !myTurn || !state.legal_actions.includes(21);
-
-    // Game Over
-    if (state.terminal && !state.last_trick_cards) {
-        showGameOver(state);
-    }
 }
 
 function showGameOver(state) {

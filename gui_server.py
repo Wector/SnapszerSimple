@@ -10,8 +10,9 @@ import json
 from typing import List, Optional, Dict
 
 # Import game logic
+from benchmark import agent_policy
 from ppo_agent import Agent, load_agent
-from snapszer_base import SnapszerState, TOTAL_ACTIONS, OBSERVATION_SIZE, card_str, card_id, SUIT_NAMES, RANK_NAMES, EXCHANGE_TRUMP_ACTION, CLOSE_TALON_ACTION, NUM_CARDS
+from snapszer_base import SnapszerState, OBSERVATION_SIZE, card_str, card_id, SUIT_NAMES, RANK_NAMES, EXCHANGE_TRUMP_ACTION, CLOSE_TALON_ACTION, NUM_CARDS
 
 app = FastAPI()
 
@@ -28,12 +29,29 @@ class GameContext:
         self.last_marriage: Optional[Dict] = None # {player: int, suit: int, points: int}
         self.model_path: Optional[str] = None
         self.model_mtime: float = 0.0
+        self.opponent: str = "network"
+        self.search_deals: int = 30
+        self.policies: Dict = {}  # opponent name -> function from states to actions
+
+    def set_agent(self, agent: Agent):
+        """Use this network, on its own and inside the search player."""
+        self.agent = agent.eval()
+        self.policies = {"network": agent_policy(self.agent, self.device)}
+        try:
+            from search_agent import rollout_policy
+        except ImportError as e:
+            print(f"The search player is unavailable ({e}). Install it with: pip install numba")
+            return
+        self.policies["search"] = rollout_policy(self.agent, self.search_deals, device=self.device, seed=None)
 
 ctx = GameContext()
 
 # --- Models ---
 class ActionRequest(BaseModel):
     action: int
+
+class OpponentRequest(BaseModel):
+    opponent: str
 
 class CardData(BaseModel):
     id: int
@@ -151,7 +169,7 @@ async def new_game():
             mtime = os.path.getmtime(ctx.model_path)
             if mtime > ctx.model_mtime:
                 print(f"Model file changed. Reloading from {ctx.model_path}...")
-                ctx.agent = load_agent(ctx.model_path, ctx.device).eval()
+                ctx.set_agent(load_agent(ctx.model_path, ctx.device))
                 ctx.model_mtime = mtime
                 print("Model reloaded successfully.")
         except Exception as e:
@@ -201,19 +219,22 @@ async def agent_step():
         return build_response(ctx.state, "It is your turn")
 
     # Agent turn
-    obs = torch.tensor(ctx.state.observation_tensor(ctx.state.current_player), dtype=torch.float32).to(ctx.device).unsqueeze(0)
-    legal = ctx.state.legal_actions()
-    mask = torch.zeros((1, TOTAL_ACTIONS)).to(ctx.device)
-    for act in legal:
-        mask[0, act] = 1.0
-    
-    with torch.no_grad():
-        action_tensor, _, _, _ = ctx.agent.get_action_and_value(obs, mask)
-        action = action_tensor.item()
-    
+    action = int(ctx.policies[ctx.opponent]([ctx.state])[0])
     apply_action_with_tracking(action)
     
     return build_response(ctx.state, f"Agent played {action}")
+
+@app.get("/api/opponent")
+async def get_opponent():
+    return {"opponent": ctx.opponent, "available": sorted(ctx.policies)}
+
+@app.post("/api/opponent")
+async def set_opponent(req: OpponentRequest):
+    """Takes effect from the agent's next move."""
+    if req.opponent not in ctx.policies:
+        raise HTTPException(status_code=400, detail="This opponent is not available")
+    ctx.opponent = req.opponent
+    return await get_opponent()
 
 def find_latest_metrics_file():
     models_dir = "models"
@@ -275,9 +296,11 @@ async def read_root():
 # --- Static Files ---
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
-def start_server(model_path: str, hidden_size: int, device: str, port: int):
+def start_server(model_path: str, hidden_size: int, device: str, port: int, opponent: str = "search",
+                 search_deals: int = 30):
     print(f"Loading model from {model_path}...")
     ctx.device = device
+    ctx.search_deals = search_deals
     ctx.model_path = model_path
     
     # Determine metrics path from model path
@@ -286,11 +309,11 @@ def start_server(model_path: str, hidden_size: int, device: str, port: int):
     ctx.metrics_path = os.path.join(model_dir, "metrics.jsonl")
     print(f"Monitoring metrics from: {ctx.metrics_path}")
     
-    ctx.agent = Agent(hidden_size=hidden_size).to(device)
+    agent = Agent(hidden_size=hidden_size).to(device)
     # Load model - handle potential map_location issues
     if os.path.exists(model_path):
         try:
-            ctx.agent = load_agent(model_path, device)
+            agent = load_agent(model_path, device)
             ctx.model_mtime = os.path.getmtime(model_path)
             print(f"Successfully loaded model from {model_path}")
         except Exception as e:
@@ -299,7 +322,13 @@ def start_server(model_path: str, hidden_size: int, device: str, port: int):
     else:
         print(f"WARNING: Model file {model_path} not found. Starting with random agent.")
         
-    ctx.agent.eval()
+    ctx.set_agent(agent)
+    if "search" in ctx.policies:
+        from search_agent import compile_solver
+        print("Preparing the search player (10 to 15 seconds)...")
+        compile_solver()
+    ctx.opponent = opponent if opponent in ctx.policies else "network"
+    print(f"Opponent: {ctx.opponent}. You can change it on the game page.")
     
     ctx.state = SnapszerState.new()
     
@@ -312,6 +341,9 @@ if __name__ == "__main__":
     parser.add_argument("--hidden-size", type=int, default=1024, help="Hidden size of the model")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--opponent", choices=["search", "network"], default="search",
+                        help="search: plays every move out with the model, much stronger; network: the model alone")
+    parser.add_argument("--search-deals", type=int, default=30, help="Sampled deals per move of the search player")
     args = parser.parse_args()
     
-    start_server(args.model, args.hidden_size, args.device, args.port)
+    start_server(args.model, args.hidden_size, args.device, args.port, args.opponent, args.search_deals)
