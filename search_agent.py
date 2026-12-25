@@ -30,6 +30,8 @@ POINTS = np.array([11, 10, 4, 3, 2] * 4, dtype=np.int64)
 STOCK = 9  # face-down cards at the start; the face-up trump lies below them
 ILLEGAL = -100.0
 TT_BITS = 17
+# Equal moves are common, above all when the game is decided. Then throw the cheapest card.
+TIE_BREAK = np.append(-POINTS, [0, -20]) * 1e-6
 _MULT = np.uint64(0x9E3779B97F4A7C15)
 
 
@@ -325,12 +327,10 @@ def evaluate(states, worlds, seed=0):
 def search_policy(worlds=30, seed=0):
     """A policy for benchmark.py: maps states to actions."""
     rng = np.random.default_rng(seed)
-    # Equal moves are common, above all when the game is decided. Then throw the cheapest card.
-    tie_break = np.append(-POINTS, [0, -20]) * 1e-6
 
     def policy(states):
         values = evaluate(states, worlds, rng.integers(2**31))
-        best = (values + tie_break).argmax(axis=1)
+        best = (values + TIE_BREAK).argmax(axis=1)
         return [EXCHANGE_TRUMP_ACTION if row[EXCHANGE_TRUMP_ACTION] > ILLEGAL else int(a)
                 for row, a in zip(values, best)]
 
@@ -378,18 +378,18 @@ def _play_out(games, agent_move):
     return result
 
 
-def rollout_policy(agent, worlds=30, prior=0.1, device="cpu", seed=0):
-    """Play each move out in `worlds` sampled deals, with `agent` moving for both sides.
+def rollout_search(agent, worlds=30, device="cpu", seed=0):
+    """Returns a function from states to (values, log_probs), both of shape (states, TOTAL_ACTIONS).
 
-    `prior` is how much we trust the agent's own preference, in game points per factor e of
-    probability. It keeps sampling noise from overruling the agent on close calls.
+    values are the average game points of each action over `worlds` sampled deals, with
+    `agent` moving for both sides after it; exact once the talon is empty; ILLEGAL where
+    illegal; and 0 where only one action is legal. log_probs are the agent's own preferences.
     """
     # Imported here because benchmark.py builds these policies itself.
     from benchmark import agent_policy, legal_mask
 
     rng = np.random.default_rng(seed)
     agent_move = agent_policy(agent, device, seed)
-    exact = search_policy(worlds=1, seed=seed)
 
     @torch.no_grad()
     def log_probs(states):
@@ -398,21 +398,16 @@ def rollout_policy(agent, worlds=30, prior=0.1, device="cpu", seed=0):
             torch.from_numpy(obs).to(device), torch.from_numpy(legal_mask(states)).to(device))
         return dist.logits.cpu().numpy()
 
-    def policy(states):
-        actions = [None] * len(states)
+    def search(states):
+        values = np.where(legal_mask(states), 0.0, ILLEGAL)
         solvable = [i for i, s in enumerate(states) if s.talon_empty() and not s.closed]
         if solvable:
-            for i, a in zip(solvable, exact([states[i] for i in solvable])):
-                actions[i] = a
-        open_ = [i for i, a in enumerate(actions) if a is None]
-        if not open_:
-            return actions
+            values[solvable] = evaluate([states[i] for i in solvable], worlds=1)
 
         games, owner = [], []
-        for i in open_:
-            s, legal = states[i], states[i].legal_actions()
-            if len(legal) == 1:
-                actions[i] = legal[0]
+        for i, s in enumerate(states):
+            legal = s.legal_actions()
+            if len(legal) == 1 or (s.talon_empty() and not s.closed):
                 continue
             v = np.array(view(s), dtype=np.int64)
             xorshift = np.array([rng.integers(1, 2**63)], dtype=np.uint64)
@@ -423,16 +418,27 @@ def rollout_policy(agent, worlds=30, prior=0.1, device="cpu", seed=0):
                     g = _imagine(s, hand, stock)
                     g.apply_action(a)
                     games.append(g)
-                    owner.append((i, a))
+                    owner.append((i, a, 1 if s.current_player == 0 else -1))
         if games:
-            totals = np.zeros((len(states), TOTAL_ACTIONS))
-            np.add.at(totals, tuple(np.array(owner).T), _play_out(games, agent_move))
-            chosen = sorted({i for i, _ in owner})
-            for i, logp in zip(chosen, log_probs([states[i] for i in chosen])):
-                sign = 1 if states[i].current_player == 0 else -1
-                legal = states[i].legal_actions()
-                score = sign * totals[i, legal] / worlds + prior * logp[legal]
-                actions[i] = legal[int(score.argmax())]
-        return actions
+            row, action, sign = np.array(owner).T
+            np.add.at(values, (row, action), sign * _play_out(games, agent_move) / worlds)
+        return values, log_probs(states)
+
+    return search
+
+
+def rollout_policy(agent, worlds=30, prior=0.1, device="cpu", seed=0):
+    """Play each move out in `worlds` sampled deals, with `agent` moving for both sides.
+
+    `prior` is how much we trust the agent's own preference, in game points per factor e of
+    probability. It keeps sampling noise from overruling the agent on close calls.
+    """
+    search = rollout_search(agent, worlds, device, seed)
+
+    def policy(states):
+        values, log_probs = search(states)
+        exact = np.array([s.talon_empty() and not s.closed for s in states])
+        score = values + np.where(exact[:, None], TIE_BREAK, prior * np.maximum(log_probs, -100))
+        return score.argmax(axis=1).tolist()
 
     return policy
